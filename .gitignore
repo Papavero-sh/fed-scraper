@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+.Python
+*.egg-info/
+
+# Scraped data — keep the code in git, but don't commit gigabytes of speeches/PDFs.
+# If you DO want to commit the data, remove the next three lines.
+data/speeches/html/
+data/speeches/text/
+data/press_conferences/pdf/
+data/press_conferences/text/
+
+# But DO commit the metadata CSVs so collaborators know what's been scraped.
+!data/speeches/speeches_metadata.csv
+!data/press_conferences/press_conferences_metadata.csv
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
