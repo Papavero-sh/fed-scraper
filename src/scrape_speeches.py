@@ -3,20 +3,24 @@ Scrape Federal Reserve Board speeches from 2006-01-18 onward.
 
 Strategy
 --------
-1. For each year 2006..current, try two annual-index URL patterns (the
-   Fed has used both over the years) and fetch whichever exists.
-2. From each annual index page, extract every link whose href matches
-   the individual-speech URL pattern:
+1. Discover every annual-index URL by scraping the Fed's own master
+   landing pages:
+       /newsevents/speeches.htm
+       /newsevents/speeches-archive.htm
+   A tolerant regex catches the naming conventions the Fed has used:
+       /newsevents/2006speech.htm        (2006-2010, no dash, singular)
+       /newsevents/2011-speeches.htm     (2011+, dash, plural)
+       /newsevents/speech/2005speech.htm (pre-2006, in archive page)
+   If discovery fails for any year, fall back to trying those patterns
+   directly.
+2. From each annual index page, extract every link matching the
+   individual-speech URL pattern:
        /newsevents/speech/{surname}{YYYYMMDD}{letter}.(htm|pdf)
-3. For each speech URL:
-     - skip if already in metadata CSV (resume support)
-     - skip if date < 2006-01-18 (start cutoff)
-     - download raw HTML (or PDF), extract plain text, save both
-4. Append rows to data/speeches/speeches_metadata.csv.
+3. For each speech URL: skip if already scraped, download, extract
+   title/location/text, save HTML + .txt, append row to CSV.
 
-The scraper is deliberately defensive: site layout has changed several
-times and will change again. Errors on a single speech do not abort
-the run.
+This design means that even when the Fed invents a new URL pattern,
+the scraper still works — it just reads links off the landing pages.
 """
 from __future__ import annotations
 
@@ -40,11 +44,26 @@ log = logging.getLogger(__name__)
 
 BASE = "https://www.federalreserve.gov"
 
-# The Fed has used (at least) two URL conventions for annual speech
-# index pages. We try them in order and use whichever returns 200.
-INDEX_URL_PATTERNS = (
-    "/newsevents/speech/{year}speech.htm",      # older: 2006speech.htm
-    "/newsevents/speech/{year}-speeches.htm",   # newer: 2021-speeches.htm
+# Master landing pages that list annual speech archives.
+LANDING_PAGES = (
+    f"{BASE}/newsevents/speeches.htm",
+    f"{BASE}/newsevents/speeches-archive.htm",
+)
+
+# Tolerant regex that matches annual-index URLs from both landing pages:
+#   /newsevents/2006speech.htm        (2006-2010, no dash, singular)
+#   /newsevents/2011-speeches.htm     (2011+,     dash, plural)
+#   /newsevents/speech/2005speech.htm (pre-2006,  in archive page)
+ANNUAL_INDEX_RE = re.compile(
+    r"/newsevents/(?:speech/)?(\d{4})-?speeches?\.htm\b",
+    re.IGNORECASE,
+)
+
+# Fallback patterns, tried in order when a year isn't found via discovery.
+FALLBACK_PATTERNS = (
+    "/newsevents/{year}speech.htm",       # 2006-2010: no dash, singular
+    "/newsevents/{year}-speeches.htm",    # 2011+: dash, plural
+    "/newsevents/speech/{year}speech.htm", # pre-2006 archive style
 )
 
 # Individual speech URL pattern:
@@ -79,13 +98,50 @@ class SpeechRow:
 # Index-page discovery
 # ---------------------------------------------------------------------------
 
-def find_year_index(session: requests.Session, year: int) -> tuple[Optional[str], Optional[str]]:
-    """Return (url, html) of the first index pattern that exists for this year."""
-    for pattern in INDEX_URL_PATTERNS:
-        url = urljoin(BASE, pattern.format(year=year))
+def discover_annual_indexes(session: requests.Session) -> dict[int, str]:
+    """
+    Scan the Fed's master landing pages to build a {year: index_url} map.
+
+    This is robust against any URL naming convention — we read the hrefs
+    the Fed itself publishes, instead of guessing.
+    """
+    found: dict[int, str] = {}
+    for url in LANDING_PAGES:
+        r = fetch(session, url)
+        if r is None:
+            continue
+        for m in ANNUAL_INDEX_RE.finditer(r.text):
+            year = int(m.group(1))
+            abs_url = urljoin(BASE, m.group(0))
+            # First hit per year wins (prefer the main landing page).
+            found.setdefault(year, abs_url)
+    log.info("discovered annual indexes for %d years: %s",
+             len(found), sorted(found.keys()))
+    return found
+
+
+def find_year_index(
+    session: requests.Session,
+    year: int,
+    discovered: dict[int, str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (url, html) for this year's annual index, using discovered
+    map first and falling back to known URL patterns."""
+    # 1. Discovered URL (most reliable)
+    url = discovered.get(year)
+    if url:
         r = fetch(session, url)
         if r is not None and r.text:
             return url, r.text
+
+    # 2. Fallback: try every known pattern until one 200s.
+    for pattern in FALLBACK_PATTERNS:
+        fallback_url = urljoin(BASE, pattern.format(year=year))
+        r = fetch(session, fallback_url)
+        if r is not None and r.text:
+            log.info("  using fallback pattern for %d: %s", year, fallback_url)
+            return fallback_url, r.text
+
     return None, None
 
 
@@ -178,30 +234,24 @@ def parse_speech_html(html: str) -> dict:
     for tag in body.find_all(["script", "style", "nav", "header", "footer",
                               "aside", "form", "button"]):
         tag.decompose()
-    # Also drop the site-wide "Last Update" banner if it's in the body
     for el in body.find_all(class_=re.compile(r"lastUpdate|share", re.I)):
         el.decompose()
 
     text = body.get_text("\n", strip=True)
-    # Collapse runs of blank lines
     text = re.sub(r"\n{3,}", "\n\n", text)
-    # Trim trailing whitespace per line
     text = "\n".join(line.rstrip() for line in text.splitlines())
 
     return {"title": title, "location": location, "text": text}
 
 
 def parse_speech_pdf(pdf_bytes: bytes) -> dict:
-    """Extract text from a PDF speech. Title/location left blank — they
-    can be back-filled from the URL/filename and the surrounding context."""
-    # Lazy import so pdfplumber isn't required just for HTML scraping.
+    """Extract text from a PDF speech. Title/location left blank."""
     import pdfplumber
     parts: list[str] = []
     with pdfplumber.open(BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
             parts.append(page.extract_text() or "")
-    text = "\n".join(parts)
-    return {"title": "", "location": "", "text": text}
+    return {"title": "", "location": "", "text": "\n".join(parts)}
 
 
 # ---------------------------------------------------------------------------
@@ -249,19 +299,24 @@ def run(
     csv_path = output_dir / "speeches_metadata.csv"
 
     existing_urls = _load_existing_urls(csv_path)
-    log.info("Already have %d speeches in metadata", len(existing_urls))
+    log.info("already have %d speeches in metadata", len(existing_urls))
 
     session = make_session()
+
+    # Discover all annual index URLs once, up front.
+    discovered = discover_annual_indexes(session)
+
     new_rows: list[SpeechRow] = []
 
     for year in range(start_year, end_year + 1):
         log.info("---- year %d ----", year)
-        idx_url, idx_html = find_year_index(session, year)
+        idx_url, idx_html = find_year_index(session, year, discovered)
         if not idx_html:
-            log.warning("no index page found for %d", year)
+            log.warning("no index page found for %d (tried discovered + %d fallback patterns)",
+                        year, len(FALLBACK_PATTERNS))
             continue
         urls = extract_speech_urls(idx_html, idx_url or BASE)
-        log.info("found %d speech links for %d", len(urls), year)
+        log.info("found %d speech links for %d (%s)", len(urls), year, idx_url)
 
         for url in urls:
             if url in existing_urls:
@@ -281,19 +336,15 @@ def run(
             stem = f"{d.isoformat()}_{speaker}{letter}"
             is_pdf = url.lower().endswith(".pdf")
 
-            # Save raw
-            raw_path = (html_dir if not is_pdf else html_dir) / (
-                f"{stem}.html" if not is_pdf else f"{stem}.pdf"
-            )
+            raw_path = html_dir / (f"{stem}.pdf" if is_pdf else f"{stem}.html")
             raw_path.write_bytes(r.content)
 
-            # Parse
             try:
                 if is_pdf:
                     parsed = parse_speech_pdf(r.content)
                 else:
                     parsed = parse_speech_html(r.text)
-            except Exception as e:  # pragma: no cover — don't crash on one bad file
+            except Exception as e:  # pragma: no cover
                 log.exception("parse failed for %s: %s", url, e)
                 parsed = {"title": "", "location": "", "text": ""}
 
@@ -315,8 +366,7 @@ def run(
             log.info("  + %s  %s", d.isoformat(), speaker)
             time.sleep(delay)
 
-        # Persist progress at the end of each year so a crash doesn't
-        # lose everything we just scraped.
+        # Persist progress at the end of each year.
         if new_rows:
             _append_rows(csv_path, new_rows)
             new_rows.clear()
@@ -325,8 +375,6 @@ def run(
 
 
 if __name__ == "__main__":
-    # Allow running this file directly for quick testing:
-    #   python src/scrape_speeches.py --start 2024 --end 2024
     import argparse
 
     logging.basicConfig(
